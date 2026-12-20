@@ -2237,8 +2237,8 @@ function fixShpCoords(geojson,prjBuf){
   if(!prjBuf||typeof proj4==='undefined'||!geojson?.features?.length)return geojson;
   try{
     const prj=new TextDecoder().decode(prjBuf);
-    // 이미 WGS84면 패스
-    if(prj.includes('GCS_WGS_1984'))return geojson;
+    // 이미 지리좌표(WGS84)면 패스 — 루트가 GEOGCS/GEOGCRS일 때만 (투영 WKT 내부의 GCS_WGS_1984 명칭 오탐 방지)
+    if(/^\s*(GEOGCS|GEOGCRS)/.test(prj))return geojson;
     // 첫 좌표 확인 - 이미 위경도 범위면 패스 (배열 깊이 무관 재귀 탐색)
     const fc=shpFirstCoord(geojson);
     if(fc&&Math.abs(fc[0])<=180&&Math.abs(fc[1])<=90)return geojson;
@@ -2249,10 +2249,27 @@ function fixShpCoords(geojson,prjBuf){
       const p=proj4(prj);
       if(p&&fc){
         const t=proj4(p,proj4('EPSG:4326'),[fc[0],fc[1]]);
-        if(Number.isFinite(t[0])&&Number.isFinite(t[1])&&t[0]>=118&&t[0]<=137&&t[1]>=30&&t[1]<=46)src=p;
+        // 전세계 유효 위경도면 채택 (한국 박스 한정 → 남반구 UTM 등이 전부 실패 처리되던 문제 수정)
+        if(Number.isFinite(t[0])&&Number.isFinite(t[1])&&t[0]>=-180&&t[0]<=180&&t[1]>=-90&&t[1]<=90)src=p;
       }
     }catch(e){}
     if(!src){
+      // WKT2(PROJCRS 등) proj4 미지원 WKT — UTM 표기(EPSG 326xx/327xx 포함)면 proj4 문자열로 직접 구성
+      let z=null,south=false,m2=prj.match(/UTM[ _]zone[ _](\d{1,2})\s*([NS])/i);
+      if(m2){z=parseInt(m2[1],10);south=/S/i.test(m2[2]);}
+      if(z===null){m2=prj.match(/\b3(27|26)(\d\d)\b/);if(m2){z=parseInt(m2[2],10);south=m2[1]==='27';}}
+      if(z!==null&&z>=1&&z<=60){
+        try{
+          const cand=proj4('+proj=utm +zone='+z+(south?' +south':'')+' +datum=WGS84 +units=m +no_defs');
+          const t=proj4(cand,proj4('EPSG:4326'),[fc[0],fc[1]]);
+          if(Number.isFinite(t[0])&&Number.isFinite(t[1])&&t[0]>=-180&&t[0]<=180&&t[1]>=-90&&t[1]<=90){src=cand;srcName='UTM'+z+(south?'S':'N');}
+        }catch(e){}
+      }
+    }
+    if(!src){
+      // 한국 표준 EPSG 추정은 좌표가 한국 TM 미터 범위일 때만 (범위 밖이면 원좌표 유지 — 오변환 방지)
+      const looksKoreanTM=fc&&fc[0]>=50000&&fc[0]<=2000000&&fc[1]>=50000&&fc[1]<=3000000;
+      if(!looksKoreanTM){console.warn('CRS: WKT 파싱 실패 + 한국 TM 범위 외 좌표 — 변환 생략(원좌표 유지)');return geojson;}
       // WKT 직접 사용 실패(깨진 WKT·원점 누락 등) → 중심자선 값으로 표준 EPSG 추정
       const cm=(prj.match(/central_?meridian["',\s]+([\d.]+)/i)||[])[1];
       const isGRS80=/Korea_2000|Korea 2000|GRS_1980|GRS 1980/i.test(prj);
@@ -2537,7 +2554,19 @@ async function loadLayerFile(file,projectName){
       if(!kmlF){toast(tr('s.nokml'));return;}
       multiLayers=kmlToMultiGeoJSON(new DOMParser().parseFromString(await kmlF.async('string'),'text/xml'),displayName);
     }else if(file.name.endsWith('.zip')){
-      displayName=file.name.replace(/\.zip$/i,'');geojson=ensureWgs84(await shp(await file.arrayBuffer()));
+      displayName=file.name.replace(/\.zip$/i,'');
+      const zbuf=await file.arrayBuffer();
+      geojson=await shp(zbuf);
+      const fc0=shpFirstCoord(geojson);
+      if(fc0&&!(Math.abs(fc0[0])<=180&&Math.abs(fc0[1])<=90)){
+        try{ // zip 내 .prj로 재시도 (WKT2 등 shpjs 내장 proj4가 못 읽는 prj 대응)
+          const z2=await JSZip.loadAsync(zbuf);
+          const pf=Object.values(z2.files).find(f=>/\.prj$/i.test(f.name)&&!f.dir);
+          if(pf)geojson=fixShpCoords(geojson,await pf.async('arraybuffer'));
+        }catch(e){}
+        const fc1=shpFirstCoord(geojson);
+        if(fc1&&Math.abs(fc1[0])>180)geojson=ensureWgs84(geojson);
+      }
     }else if(file.name.endsWith('.geojson')||file.name.endsWith('.json')){
       displayName=file.name.replace(/\.[^.]+$/,'');geojson=JSON.parse(await file.text());
     }else if(file.name.endsWith('.kml')){
